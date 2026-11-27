@@ -30,6 +30,139 @@ Same prompt, same model file, 8 threads, on an Intel i9-7920X (12 cores / 24 thr
 
 The original is tuned for an AMD EPYC 7642 and is not expected to be slow there. These numbers are for this one CPU.
 
+## How it works
+
+### From prompt to text
+
+```
+ "how big is the sun"
+          |
+          v
+  +----------------+   chat template + BPE merges (tokenize)
+  |   tokenizer    |   <|im_start|>user\n ...prompt... <|im_end|>\n
+  +----------------+   <|im_start|>assistant\n <think>\n\n</think>\n\n
+          |
+          v  token ids (17 for this prompt)
+  +----------------+   forward() once per prompt token; logits are only
+  |    prefill     |   computed for the last one. Fills the KV cache.
+  +----------------+
+          |
+          v  first generated token
+  +----------------+     +--------------------------------------------+
+  |     decode     |---->| print token text, flush stdout immediately |
+  |  (loop)        |     +--------------------------------------------+
+  |                |   feed the token back through forward() to get the next
+  +----------------+   stop at <|im_end|>, <|endoftext|> or -n tokens
+```
+
+### One token through the network: `forward()`
+
+```
+  token id
+     |
+     v
+  embedding row (dequantized)  ---------------------> x   [1024 floats]
+     |
+     |   repeated for each of the 28 layers
+     |  +-----------------------------------------------------------------+
+     |  |  x --> RMSNorm --> q,k,v matvec (one fused 4096-row product)    |
+     |  |                      |                                          |
+     |  |        per head: RMSNorm, then RoPE (v is not rotated)          |
+     |  |                      |                                          |
+     |  |    k,v --> KV cache     attention(q, all cached k,v) --> att    |
+     |  |                      |                                          |
+     |  |   x = x + o_proj(att)                    <- residual add        |
+     |  |                      |                                          |
+     |  |   RMSNorm --> gate, up --> SiLU(gate) * up                      |
+     |  |                      |                                          |
+     |  |   x = x + down_proj(...)                 <- residual add        |
+     |  +-----------------------------------------------------------------+
+     v
+  RMSNorm --> logits = embedding_matrix . x   [151936 scores]
+     |
+     v
+  argmax (lowest id wins ties) --> next token id
+```
+
+### Attention with grouped KV heads
+
+```
+  query heads  q0  q1 | q2  q3 | q4  q5 | ...  | q14 q15      16 heads x 128
+                \  /     \  /     \  /           \  /
+  kv heads       k0       k1       k2     ...      k7          8 heads x 128
+
+  Each pair of query heads reads the same key/value head.
+
+  For one query head at position t:
+
+     score[i] = (q . k_i) / sqrt(128)        for every cached position i <= t
+     weights  = softmax(score)               max subtracted first, exp8()
+     out      = sum_i weights[i] * v_i
+
+  KV cache layout:  [layer][position][kv head][128 floats]   (separate K and V)
+```
+
+### Q8_0 weights and the matvec kernel
+
+```
+  One matrix row of K weights (K = 1024 -> 1088 bytes):
+
+  +-------------------------------------+-------------------------------+
+  | K x int8 weights                    | K/32 x fp16 scales            |
+  | [block 0][block 1] ... 32 each      | [s0][s1] ... 2 bytes each     |
+  +-------------------------------------+-------------------------------+
+        weight = int8 value * scale of its 32-weight block
+
+  mv_group() computes 4 rows at once so each loaded piece of x is used 4 times:
+
+                 x block (32 floats), loaded once
+                      |
+        +------+------+------+------+
+        v      v      v      v
+      row 0  row 1  row 2  row 3      each: 32 int8 -> float, 4 FMAs,
+        |      |      |      |        then acc += block_dot * block_scale
+       acc0   acc1   acc2   acc3      (8 lanes each)
+        \      |      |      /
+         hadd, hadd, hadd + add   ->   4 output floats
+
+  matvec() splits the rows across threads in groups of 4, always the same
+  split, so the result does not depend on the thread count.
+```
+
+### The `.asmbin` file (643,469,504 bytes)
+
+```
+  offset
+  0            +-----------------------------------+
+               | header (128 B)                    |  sizes, offsets below
+  128          +-----------------------------------+
+               | tokenizer                         |  byte->token table, token
+               |                                   |  texts, BPE merge hash table
+  9,973,952    +-----------------------------------+
+               | embedding / output matrix         |  Q8_0 [151936 x 1024]
+  175,280,320  +-----------------------------------+
+               | layer 0                           |
+               | layer 1        28 layers, each    |  stride 16,720,896 B
+               | ...            laid out as below  |
+  643,465,408  +-----------------------------------+
+               | final RMSNorm weights (f32 x 1024)|
+  643,469,504  +-----------------------------------+
+
+  One layer (offsets from the layer start):
+
+  0x000000  in_norm    f32[1024]
+  0x001000  q_norm     f32[128]
+  0x001200  k_norm     f32[128]
+  0x001400  post_norm  f32[1024]
+  0x002400  q_proj, k_proj, v_proj   Q8_0, 2048 + 1024 + 1024 rows, back to back
+  0x442400  o_proj     Q8_0 [1024 x 2048]
+  0x662400  gate_proj  Q8_0 [3072 x 1024]
+  0x992400  up_proj    Q8_0 [3072 x 1024]
+  0xcc2400  down_proj  Q8_0 [1024 x 3072]
+```
+
+The offsets and shapes are named constants at the top of `engine.c`, with compile-time checks against these values.
+
 ## Setup
 
 Requirements: Linux x86-64 CPU with AVX2/FMA/F16C, `gcc` with OpenMP, `make`, `curl`, `git`, Python 3 with `numpy`.
