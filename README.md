@@ -21,6 +21,15 @@ It reproduces the reference greedy token ids from the original repo's `golden_re
 (4 prompts, 1/4/8 threads). The arithmetic order follows the original kernels. The model file format is
 `.asmbin` v2, described in that repo's `FORMAT_SPEC.md`.
 
+## Speed
+
+Same prompt, same model file, 8 threads, on an Intel i9-7920X (12 cores / 24 threads). Top: the original
+`opus` machine-code engine. Bottom: this C version. Decode went from 46.25 to 71.92 tok/s.
+
+![Original opus engine vs this C version, 8 threads](toks.png)
+
+The original is tuned for an AMD EPYC 7642 and is not expected to be slow there. These numbers are for this one CPU.
+
 ## Setup
 
 Requirements: Linux x86-64 CPU with AVX2/FMA/F16C, `gcc` with OpenMP, `make`, `curl`, `git`, Python 3 with `numpy`.
