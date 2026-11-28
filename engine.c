@@ -281,16 +281,7 @@ static void mv_group(const uint8_t *W, size_t stride, int K, float *out, const f
 // W is a Q8_0 matrix with `rows` rows of K weights. The work is split across threads in groups of 4
 // rows. Every row is computed independently with the same arithmetic, so the result does not depend
 // on the thread count.
-#ifdef USE_CUDA
-extern void gpu_init(const uint8_t *model, size_t size);
-extern void gpu_matvec(size_t woff, int K, int rows, float *out, const float *x, int resid);
-#endif
-
 static void matvec(const uint8_t *W, int K, int rows, float *out, const float *x, int resid) {
-#ifdef USE_CUDA
-    gpu_matvec((size_t)(W - M.base), K, rows, out, x, resid);  // weights already live on the GPU
-    return;
-#endif
     size_t stride = Q8_ROW_BYTES(K);       // bytes per row: K int8 weights + K/32 fp16 scales
     int groups = rows / ROWS_PER_GROUP;    // rows is always a multiple of 4 in this model
 #pragma omp parallel for schedule(static)  // static: each thread always gets the same rows
@@ -402,6 +393,16 @@ static void attention(int layer, int pos) {
 //   want_logits  non-zero for the last prompt token and every generated token
 // Returns the id of the highest-scoring next token, or -1 when logits were not requested.
 // ---- FWD (0x401990): one transformer step; returns argmax token if want_logits ----
+#ifdef USE_CUDA
+// Layout of the model file, handed to the GPU backend (must match struct GpuLayout in gpu.cu).
+struct GpuLayout {
+    size_t layers, layer_stride, embed, final_norm;
+    size_t in_norm, q_norm, k_norm, post_norm, qkv, o, gate, up, down;
+};
+extern void gpu_init(const uint8_t *model, size_t size, const struct GpuLayout *l, size_t maxpos);
+extern int gpu_forward(int tok, int pos, int want_logits, const float *cs, const float *sn);
+#endif
+
 static int forward(int tok, int pos, int want_logits) {
     // RoPE cos/sin for this position, one pair of values per rotation frequency.
     float cs[ROPE_PAIRS], sn[ROPE_PAIRS];
@@ -410,6 +411,9 @@ static int forward(int tok, int pos, int want_logits) {
         cs[i] = (float)cosl((long double)ang);
         sn[i] = (float)sinl((long double)ang);
     }
+#ifdef USE_CUDA
+    return gpu_forward(tok, pos, want_logits, cs, sn); // the whole network runs on the GPU
+#endif
     embed_row(tok);                                    // X = embedding of the input token
     for (int l = 0; l < NL; l++) {                     // the 28 transformer layers
         // Locate this layer's weights inside the file image.
@@ -579,9 +583,6 @@ int main(int argc, char **argv) {
     M.tok_bytes = tk + *(const uint64_t *)(tk + TK_TOK_BYTES);
     M.ht = tk + *(const uint64_t *)(tk + TK_MERGE_HT);
 
-#ifdef USE_CUDA
-    gpu_init(buf, sz);                                             // upload the whole model once
-#endif
     rope_init();                                                   // precompute the RoPE frequencies
     int32_t *ptoks = malloc(sizeof(int32_t) * (strlen(prompt) + 64));  // prompt ids (at most one per byte + template)
     int np = tokenize(prompt, ptoks);                              // np = prompt length in tokens
@@ -589,6 +590,12 @@ int main(int argc, char **argv) {
     Kc = calloc(NL * maxpos * KV_DIM, sizeof(float));              // zero-initialized keys, all layers
     Vc = calloc(NL * maxpos * KV_DIM, sizeof(float));              // zero-initialized values, all layers
     LOGITS = malloc(sizeof(float) * VOCAB);
+#ifdef USE_CUDA
+    struct GpuLayout lay = {(size_t)(M.layers - M.base), M.layer_stride, (size_t)(M.embed - M.base),
+                            (size_t)((const uint8_t *)M.final_norm - M.base), OFF_IN_NORM, OFF_Q_NORM,
+                            OFF_K_NORM, OFF_POST_NORM, OFF_QKV, OFF_O, OFF_GATE, OFF_UP, OFF_DOWN};
+    gpu_init(buf, sz, &lay, maxpos);                               // upload the model, allocate the GPU KV cache
+#endif
     int32_t *gen = malloc(sizeof(int32_t) * (n_gen + 1));          // generated ids
 
     // Prefill: feed every prompt token through the network. Only the last one needs logits;
