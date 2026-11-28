@@ -281,7 +281,16 @@ static void mv_group(const uint8_t *W, size_t stride, int K, float *out, const f
 // W is a Q8_0 matrix with `rows` rows of K weights. The work is split across threads in groups of 4
 // rows. Every row is computed independently with the same arithmetic, so the result does not depend
 // on the thread count.
+#ifdef USE_CUDA
+extern void gpu_init(const uint8_t *model, size_t size);
+extern void gpu_matvec(size_t woff, int K, int rows, float *out, const float *x, int resid);
+#endif
+
 static void matvec(const uint8_t *W, int K, int rows, float *out, const float *x, int resid) {
+#ifdef USE_CUDA
+    gpu_matvec((size_t)(W - M.base), K, rows, out, x, resid);  // weights already live on the GPU
+    return;
+#endif
     size_t stride = Q8_ROW_BYTES(K);       // bytes per row: K int8 weights + K/32 fp16 scales
     int groups = rows / ROWS_PER_GROUP;    // rows is always a multiple of 4 in this model
 #pragma omp parallel for schedule(static)  // static: each thread always gets the same rows
@@ -570,6 +579,9 @@ int main(int argc, char **argv) {
     M.tok_bytes = tk + *(const uint64_t *)(tk + TK_TOK_BYTES);
     M.ht = tk + *(const uint64_t *)(tk + TK_MERGE_HT);
 
+#ifdef USE_CUDA
+    gpu_init(buf, sz);                                             // upload the whole model once
+#endif
     rope_init();                                                   // precompute the RoPE frequencies
     int32_t *ptoks = malloc(sizeof(int32_t) * (strlen(prompt) + 64));  // prompt ids (at most one per byte + template)
     int np = tokenize(prompt, ptoks);                              // np = prompt length in tokens

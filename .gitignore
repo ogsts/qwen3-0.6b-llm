@@ -1,3 +1,5 @@
 qwen3_engine
 *.asmbin
 models/
+qwen3_engine_cuda
+*.o
