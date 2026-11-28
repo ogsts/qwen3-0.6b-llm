@@ -3,3 +3,5 @@ qwen3_engine
 models/
 qwen3_engine_cuda
 *.o
+*.vitbin
+__pycache__/
